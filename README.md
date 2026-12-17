@@ -43,7 +43,7 @@ A short "dry run" of the `reachy_debug.py` sequential demo runner (simulator): s
 AI Assistant  --stdio-->  MCP Server (reachy.py)  -->  ReachyMini SDK  -->  Robot / Simulator
 ```
 
-The server exposes 16 tools, 4 prompts, and 4 resources via the [Model Context Protocol](https://modelcontextprotocol.io). An AI assistant calls these tools to see through the robot's camera, move the robot, express emotions, play sounds, or detect audio direction -- no robotics knowledge needed on the AI side.
+The server exposes 19 tools, 4 prompts, and 4 resources via the [Model Context Protocol](https://modelcontextprotocol.io). An AI assistant calls these tools to see through the robot's camera, move the robot, express emotions, play sounds, or detect audio direction -- no robotics knowledge needed on the AI side.
 
 ## Installation
 

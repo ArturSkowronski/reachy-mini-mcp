@@ -6,13 +6,13 @@ build-backend = "setuptools.build_meta"
 name = "reachy-mini-mcp"
 version = "0.1.0"
 description = "Basic MCP for Reachy Mini"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 authors = [
     {name = "Artur Skowronski", email = "me@arturskowronski.com"}
 ]
 dependencies = [
     "httpx>=0.28.1",
-    "mcp[cli]>=1.25.0",
+    "mcp[cli]>=1.25.0,<2",
     # Explicitly avoid yanked numpy versions that can break CI installs.
     "numpy!=2.4.0",
     "opencv-python-headless>=4.9.0.80",

@@ -3,7 +3,10 @@ import os
 import re
 from typing import Any
 
+import asyncio
+
 import cv2
+import httpx
 from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.server.fastmcp.prompts.base import AssistantMessage, UserMessage
 from mcp.types import ToolAnnotations
@@ -32,6 +35,47 @@ from reachy_zenoh_patch import disable_zenoh_shared_memory
 
 # Initialize FastMCP server
 mcp = FastMCP("reachy-mini-mcp")
+
+
+def _robot_kwargs() -> dict[str, Any]:
+    """Extra ReachyMini() arguments from the environment.
+
+    REACHY_MEDIA_BACKEND: "default" (SDK picks), "webrtc" or "local". On macOS with
+    reachy-mini 1.8 the local IPC camera reader breaks the daemon's camera pipeline,
+    so a daemon shared with the desktop app should use "webrtc".
+    """
+    backend = os.environ.get("REACHY_MEDIA_BACKEND")
+    return {"media_backend": backend} if backend else {}
+
+
+CAMERA_WARMUP_FRAMES = int(os.environ.get("REACHY_CAMERA_WARMUP_FRAMES", "3"))
+
+
+def _grab_frame(mini: Any, timeout: float = 5.0):
+    """Return a camera frame, waiting for the stream and letting exposure settle.
+
+    With reachy-mini >= 1.8 frames come asynchronously from the daemon's media
+    server, so the first reads can be None. Older SDKs open the camera directly,
+    where the first frames are dark. Wait for frames and keep the latest of a few.
+    """
+    import time
+
+    frame = None
+    good = 0
+    deadline = time.monotonic() + timeout
+    for _ in range(max(1, CAMERA_WARMUP_FRAMES) * 50):
+        f = mini.media.get_frame()
+        if f is not None:
+            frame = f
+            good += 1
+            if good >= max(1, CAMERA_WARMUP_FRAMES):
+                break
+        if time.monotonic() > deadline:
+            break
+        if f is None:
+            time.sleep(0.05)
+    return frame
+
 
 # Avoid Zenoh POSIX shm errors in sandboxed environments by forcing shared memory off.
 disable_zenoh_shared_memory()
@@ -205,7 +249,7 @@ def find_person() -> list:
 async def do_barrel_roll() -> str:
     """Do the barrel roll with Reachy."""
 
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         print("Connected to simulation!")
 
         # Look up and tilt head
@@ -233,7 +277,7 @@ async def play_sound(sound_name: str) -> str:
     Args:
         sound_name: Name of the sound to play (without .wav extension)
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         mini.media.play_sound(f"{sound_name}.wav")
     return f"Reachy played: {sound_name}"
 
@@ -289,7 +333,7 @@ async def speak_text(
     )
 
     try:
-        with ReachyMini() as mini:
+        with ReachyMini(**_robot_kwargs()) as mini:
             mini.media.play_sound(audio_path)
     finally:
         try:
@@ -323,7 +367,7 @@ async def express_emotion(emoji: str) -> str:
     Args:
         emoji: The emoji character representing the emotion
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         # Emotion mappings
         if emoji == "😊":  # Happy
             mini.goto_target(
@@ -423,7 +467,7 @@ async def look_at_point(x: float, y: float, z: float, duration: float = 1.0) -> 
         z: Z coordinate in meters (up/down)
         duration: Movement duration in seconds (default: 1.0)
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         mini.look_at_world(x, y, z, duration=duration)
     return f"Reachy looking at point ({x}, {y}, {z})"
 
@@ -444,7 +488,7 @@ async def move_antennas(right: float, left: float, duration: float = 0.5) -> str
     right = max(-3.14, min(3.14, right))
     left = max(-3.14, min(3.14, left))
 
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         mini.goto_target(antennas=[right, left], duration=duration)
     return f"Moved antennas to right={right:.2f}, left={left:.2f}"
 
@@ -458,7 +502,7 @@ async def reset_position(duration: float = 1.5) -> str:
     Args:
         duration: Movement duration in seconds (default: 1.5)
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         mini.goto_target(head=create_head_pose(), antennas=[0, 0], duration=duration)
     return "Reachy reset to neutral position"
 
@@ -469,7 +513,7 @@ async def wake_up() -> str:
 
     This is a greeting behavior that can be used when starting interaction.
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         mini.wake_up()
     return "Reachy woke up!"
 
@@ -480,9 +524,69 @@ async def go_to_sleep() -> str:
 
     This is a farewell behavior that can be used when ending interaction.
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         mini.goto_sleep()
     return "Reachy went to sleep"
+
+
+DAEMON_URL = os.environ.get("REACHY_DAEMON_URL", "http://127.0.0.1:8000").rstrip("/")
+CONVERSATION_APP = os.environ.get(
+    "REACHY_CONVERSATION_APP", "reachy_mini_conversation_app"
+)
+
+
+async def _daemon(method: str, path: str, timeout: float = 30.0) -> Any:
+    """Call the Reachy Mini daemon REST API and return the decoded JSON (or None)."""
+    async with httpx.AsyncClient(base_url=DAEMON_URL, timeout=timeout) as client:
+        response = await client.request(method, path)
+        response.raise_for_status()
+        return response.json() if response.content else None
+
+
+async def _app_state() -> str | None:
+    status = await _daemon("GET", "/api/apps/current-app-status")
+    return (status or {}).get("state")
+
+
+@mcp.tool(annotations=MOVEMENT)
+async def start_conversation() -> str:
+    """Wake Reachy Mini and start the voice conversation app (Polish, OpenAI realtime).
+
+    Use when the user wants to talk to the robot. The robot enables its motors,
+    plays the wake-up animation and starts listening.
+    """
+    if await _app_state() in ("starting", "running"):
+        return "Conversation app is already running - Reachy is listening."
+    await _daemon("POST", "/api/motors/set_mode/enabled")
+    await _daemon("POST", "/api/move/play/wake_up")
+    await _daemon("POST", f"/api/apps/start-app/{CONVERSATION_APP}")
+    for _ in range(30):
+        state = await _app_state()
+        if state == "running":
+            return "Reachy is awake and listening (conversation app running)."
+        if state in (None, "error", "done", "stopped"):
+            break
+        await asyncio.sleep(1)
+    return f"Conversation app did not reach running state (state={state})."
+
+
+@mcp.tool(annotations=MOVEMENT)
+async def stop_conversation() -> str:
+    """Stop the voice conversation app and put Reachy Mini to sleep with motors off."""
+    if await _app_state() is not None:
+        await _daemon("POST", "/api/apps/stop-current-app", timeout=60.0)
+    await _daemon("POST", "/api/move/play/goto_sleep")
+    await asyncio.sleep(5)
+    await _daemon("POST", "/api/motors/set_mode/disabled")
+    return "Reachy is asleep (conversation app stopped, motors disabled)."
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def conversation_status() -> str:
+    """Report whether the voice conversation app is running and the motor mode."""
+    state = await _app_state()
+    motors = (await _daemon("GET", "/api/motors/status") or {}).get("mode")
+    return json.dumps({"conversation_app": state or "stopped", "motors": motors})
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -493,7 +597,7 @@ async def detect_sound_direction() -> str:
     speech was detected.
     - Angle: 0 = left, π/2 = front/back, π = right
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         angle, speech_detected = mini.media.audio.get_DoA()
 
     # Convert to degrees for easier understanding
@@ -526,7 +630,7 @@ async def move_head(
         yaw: Yaw rotation in degrees (default: 0)
         duration: Movement duration in seconds (default: 1.0)
     """
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         pose = create_head_pose(
             x=x, y=y, z=z, roll=roll, pitch=pitch, yaw=yaw, mm=True, degrees=True
         )
@@ -546,8 +650,8 @@ async def capture_image(quality: int = 90) -> Image:
         quality: JPEG compression quality 1-100 (default: 90)
     """
     quality = max(1, min(100, quality))
-    with ReachyMini() as mini:
-        frame = mini.media.get_frame()
+    with ReachyMini(**_robot_kwargs()) as mini:
+        frame = _grab_frame(mini)
     if frame is None:
         raise RuntimeError("Camera not available or failed to capture frame")
     success, jpeg_bytes = cv2.imencode(
@@ -587,7 +691,7 @@ async def scan_surroundings(
         await ctx.info(f"Starting scan: {steps} positions across {yaw_range:.0f}°")
 
     result: list = []
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         for i, yaw in enumerate(yaw_positions, 1):
             if ctx:
                 await ctx.report_progress(progress=i, total=steps + 1)
@@ -643,7 +747,7 @@ async def nod(cycles: int = 2, speed: float = 0.3) -> str:
     cycles = max(1, min(5, cycles))
     speed = max(0.1, min(1.0, speed))
 
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         for _ in range(cycles):
             mini.goto_target(
                 head=create_head_pose(pitch=15, mm=True, degrees=True),
@@ -675,7 +779,7 @@ async def shake_head(cycles: int = 2, speed: float = 0.3) -> str:
     cycles = max(1, min(5, cycles))
     speed = max(0.1, min(1.0, speed))
 
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         for _ in range(cycles):
             mini.goto_target(
                 head=create_head_pose(yaw=-20, mm=True, degrees=True),
@@ -728,7 +832,7 @@ async def track_face(duration: float = 0.4, ctx: Context | None = None) -> str:
     """
     face_cascade = _get_face_cascade()
 
-    with ReachyMini() as mini:
+    with ReachyMini(**_robot_kwargs()) as mini:
         frame = mini.media.get_frame()
         if frame is None:
             return "Camera not available"
@@ -781,7 +885,31 @@ async def track_face(duration: float = 0.4, ctx: Context | None = None) -> str:
 
 
 def main():
-    mcp.run(transport="stdio")
+    """Run the server.
+
+    Transport is chosen with REACHY_MCP_TRANSPORT (default: stdio). For
+    "streamable-http" the server listens on REACHY_MCP_HOST:REACHY_MCP_PORT
+    (default 127.0.0.1:8765) at /mcp, so it can run on the machine the robot
+    is plugged into and be reached remotely (e.g. via `tailscale serve`).
+    """
+    transport = os.environ.get("REACHY_MCP_TRANSPORT", "stdio")
+    if transport in ("http", "streamable-http"):
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        mcp.settings.host = os.environ.get("REACHY_MCP_HOST", "127.0.0.1")
+        mcp.settings.port = int(os.environ.get("REACHY_MCP_PORT", "8765"))
+        allowed = os.environ.get("REACHY_MCP_ALLOWED_HOSTS", "")
+        if allowed:
+            hosts = [h.strip() for h in allowed.split(",") if h.strip()]
+            mcp.settings.transport_security = TransportSecuritySettings(
+                enable_dns_rebinding_protection=True,
+                allowed_hosts=hosts,
+                allowed_origins=[f"https://{h}" for h in hosts]
+                + [f"http://{h}" for h in hosts],
+            )
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

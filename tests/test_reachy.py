@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from reachy import (
+    CAMERA_WARMUP_FRAMES,
     capture_image,
     detect_sound_direction,
     express_emotion,
@@ -528,7 +529,7 @@ async def test_capture_image(mock_reachy_with_frame):
     result = await capture_image()
 
     assert isinstance(result, Image)
-    mock_reachy_with_frame.media.get_frame.assert_called_once()
+    assert mock_reachy_with_frame.media.get_frame.call_count == CAMERA_WARMUP_FRAMES
 
 
 async def test_capture_image_camera_unavailable(mock_reachy):
@@ -840,3 +841,66 @@ async def test_detect_sound_connection_error():
     with patch("reachy.ReachyMini", mock_class):
         with pytest.raises(OSError, match="Network unreachable"):
             await detect_sound_direction()
+
+
+# --- conversation app control via daemon API ---------------------------------
+
+from unittest.mock import AsyncMock  # noqa: E402
+
+
+class _FakeDaemon:
+    def __init__(self, states):
+        self.states = list(states)
+        self.calls = []
+
+    async def __call__(self, method, path, timeout=30.0):
+        self.calls.append((method, path))
+        if path == "/api/apps/current-app-status":
+            state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+            return None if state is None else {"state": state}
+        if path == "/api/motors/status":
+            return {"mode": "enabled"}
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_start_conversation_wakes_and_starts_app(monkeypatch):
+    import reachy
+
+    fake = _FakeDaemon([None, "starting", "running"])
+    monkeypatch.setattr(reachy, "_daemon", fake)
+    monkeypatch.setattr(reachy.asyncio, "sleep", AsyncMock())
+    result = await reachy.start_conversation()
+    assert "listening" in result
+    posts = [p for m, p in fake.calls if m == "POST"]
+    assert posts == [
+        "/api/motors/set_mode/enabled",
+        "/api/move/play/wake_up",
+        "/api/apps/start-app/reachy_mini_conversation_app",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_start_conversation_noop_when_running(monkeypatch):
+    import reachy
+
+    fake = _FakeDaemon(["running"])
+    monkeypatch.setattr(reachy, "_daemon", fake)
+    assert "already running" in await reachy.start_conversation()
+    assert all(m == "GET" for m, _ in fake.calls)
+
+
+@pytest.mark.asyncio
+async def test_stop_conversation_sleeps_and_disables_motors(monkeypatch):
+    import reachy
+
+    fake = _FakeDaemon(["running"])
+    monkeypatch.setattr(reachy, "_daemon", fake)
+    monkeypatch.setattr(reachy.asyncio, "sleep", AsyncMock())
+    assert "asleep" in await reachy.stop_conversation()
+    posts = [p for m, p in fake.calls if m == "POST"]
+    assert posts == [
+        "/api/apps/stop-current-app",
+        "/api/move/play/goto_sleep",
+        "/api/motors/set_mode/disabled",
+    ]

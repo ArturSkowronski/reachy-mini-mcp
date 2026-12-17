@@ -31,6 +31,9 @@ EXPECTED_TOOLS = {
     "detect_sound_direction",
     "move_head",
     "speak_text",
+    "start_conversation",
+    "stop_conversation",
+    "conversation_status",
 }
 
 
@@ -48,7 +51,7 @@ def _make_mock_mini():
 
 
 async def test_all_tools_registered():
-    """All 16 tools should be discoverable via list_tools."""
+    """All 19 tools should be discoverable via list_tools."""
     async with create_connected_server_and_client_session(server) as session:
         result = await session.list_tools()
         tool_names = {t.name for t in result.tools}
